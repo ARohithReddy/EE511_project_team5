@@ -1,0 +1,178 @@
+--- a/fpga/host/fpga_access.c
++++ b/fpga/host/fpga_access.c
+@@ -12,6 +12,7 @@
+ #include <fpga_mgmt.h>
+ #include <fpga_pci.h>
+ #include "fpga_access.h"
++#include "unet_posix.h"
+ 
+ #define DMA_CHUNK (1024U * 1024U)
+ #define DMA_ALIGN 64U
+@@ -45,8 +46,8 @@
+ }
+ void fpga_close(void) {
+     if (bar4 != PCI_BAR_HANDLE_INIT) (void)fpga_mem_fence();
+-    if (dma_h2c >= 0) { close(dma_h2c); dma_h2c = -1; }
+-    if (dma_c2h >= 0) { close(dma_c2h); dma_c2h = -1; }
++    if (dma_h2c >= 0) { unet_os_close(dma_h2c); dma_h2c = -1; }
++    if (dma_c2h >= 0) { unet_os_close(dma_c2h); dma_c2h = -1; }
+     free(dma_buffer); dma_buffer = NULL;
+     if (wc4 != PCI_BAR_HANDLE_INIT) { fpga_pci_detach(wc4); wc4 = PCI_BAR_HANDLE_INIT; }
+     if (bar4 != PCI_BAR_HANDLE_INIT) { fpga_pci_detach(bar4); bar4 = PCI_BAR_HANDLE_INIT; }
+@@ -60,21 +61,21 @@
+ static int dma_open_checked(const char *path, int flags, const char *bdf) {
+     struct stat st;
+     char link[128], resolved[PATH_MAX], component[64];
+-    int fd = open(path, flags | O_CLOEXEC);
++    int fd = unet_os_open(path, flags | O_CLOEXEC);
+     if (fd < 0) { perror(path); return -1; }
+-    if (fstat(fd, &st) || !S_ISCHR(st.st_mode)) {
+-        fail("XDMA path must be a character device"); close(fd); return -1;
++    if (unet_os_fstat(fd, &st) || !S_ISCHR(st.st_mode)) {
++        fail("XDMA path must be a character device"); unet_os_close(fd); return -1;
+     }
+     snprintf(link, sizeof(link), "/sys/dev/char/%u:%u/device", major(st.st_rdev), minor(st.st_rdev));
+     snprintf(component, sizeof(component), "/%s/", bdf);
+-    if (!realpath(link, resolved)) {
+-        fail("Cannot verify XDMA device PCI binding through sysfs"); close(fd); return -1;
++    if (!unet_os_realpath(link, resolved)) {
++        fail("Cannot verify XDMA device PCI binding through sysfs"); unet_os_close(fd); return -1;
+     }
+     /* realpath may end at the PCI device or a child below it. */
+     const size_t n = strlen(resolved), b = strlen(bdf);
+     if (!strstr(resolved, component) &&
+         !(n > b && resolved[n - b - 1] == '/' && strcmp(resolved + n - b, bdf) == 0)) {
+-        fail("XDMA device does not belong to the selected FPGA application PF"); close(fd); return -1;
++        fail("XDMA device does not belong to the selected FPGA application PF"); unet_os_close(fd); return -1;
+     }
+     return fd;
+ }
+@@ -197,8 +198,8 @@
+         size_t done = 0;
+         if (writing) memcpy(dma_buffer, data, chunk);
+         while (done < chunk) {
+-            ssize_t n = writing ? pwrite(dma_h2c, dma_buffer + done, chunk - done, (off_t)(addr + done))
+-                                : pread(dma_c2h, dma_buffer + done, chunk - done, (off_t)(addr + done));
++            ssize_t n = writing ? unet_os_pwrite(dma_h2c, dma_buffer + done, chunk - done, (off_t)(addr + done))
++                                : unet_os_pread(dma_c2h, dma_buffer + done, chunk - done, (off_t)(addr + done));
+             if (n < 0 && errno == EINTR) continue;
+             if (n <= 0 || (size_t)n > chunk - done || (n % DMA_ALIGN) != 0) {
+                 return fail("XDMA transfer failed or returned an unaligned/zero short transfer");
+--- /dev/null
++++ b/fpga/host/unet_posix.h
+@@ -0,0 +1,34 @@
++#ifndef UNET_POSIX_H
++#define UNET_POSIX_H
++
++#include <fcntl.h>
++#include <stdlib.h>
++#include <sys/stat.h>
++#include <sys/types.h>
++#include <unistd.h>
++
++/* Select mocks before libc can redirect calls to fortified or large-file
++   symbols. Production builds resolve directly to the normal POSIX functions. */
++#ifdef UNET_TRANSPORT_TEST
++int unet_test_open(const char *path, int flags);
++int unet_test_close(int fd);
++int unet_test_fstat(int fd, struct stat *st);
++char *unet_test_realpath(const char *path, char *resolved);
++ssize_t unet_test_pread(int fd, void *data, size_t bytes, off_t offset);
++ssize_t unet_test_pwrite(int fd, const void *data, size_t bytes, off_t offset);
++#define unet_os_open unet_test_open
++#define unet_os_close unet_test_close
++#define unet_os_fstat unet_test_fstat
++#define unet_os_realpath unet_test_realpath
++#define unet_os_pread unet_test_pread
++#define unet_os_pwrite unet_test_pwrite
++#else
++#define unet_os_open open
++#define unet_os_close close
++#define unet_os_fstat fstat
++#define unet_os_realpath realpath
++#define unet_os_pread pread
++#define unet_os_pwrite pwrite
++#endif
++
++#endif
+--- a/fpga/host/Makefile
++++ b/fpga/host/Makefile
+@@ -15,7 +15,7 @@
+ unet_host: unet_host.cpp unet_device_io256.h unet_register_types.h fpga_access.h fpga_access.o $(NETWORK_HEADERS) $(GENERATED)
+ 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -I. -I.generated $(LDFLAGS) -o $@ unet_host.cpp fpga_access.o -L$(SDK_DIR)/userspace/lib -lfpga_mgmt -lfpga_pci -lutils -lpthread $(LDLIBS)
+ 
+-fpga_access.o: fpga_access.c fpga_access.h
++fpga_access.o: fpga_access.c fpga_access.h unet_posix.h
+ 	$(CC) $(CPPFLAGS) $(CFLAGS) -I$(SDK_DIR)/userspace/include -c -o $@ $<
+ 
+ plan: unet_host_plan
+--- a/tests/test_transport.c
++++ b/tests/test_transport.c
+@@ -11,6 +11,10 @@
+ #include <unistd.h>
+ #include "fpga_pci.h"
+ #include "fpga_access.h"
++#include "unet_posix.h"
++#ifndef UNET_TRANSPORT_TEST
++#error "Compile this mock test with -DUNET_TRANSPORT_TEST"
++#endif
+ #define BASE UINT64_C(0x1000000000)
+ static unsigned char memory[3 * 1024 * 1024];
+ static int burstable = 1, wc_fail, attach_fail, io_fail, active, sdk_pending;
+@@ -74,17 +78,17 @@
+     assert(h == 12 && !(a & 3) && !((uintptr_t)v & 3));
+     memcpy(location(a, n * 4), v, n * 4); ++nburst; sdk_pending = 1; return 0;
+ }
+-int __wrap_open(const char *path, int flags, ...) {
++int unet_test_open(const char *path, int flags) {
+     if (!strcmp(path, "/dev/mock_h2c")) { assert((flags & O_ACCMODE) == O_WRONLY); ++dma_active; return 203; }
+     if (!strcmp(path, "/dev/mock_c2h")) { assert((flags & O_ACCMODE) == O_RDONLY); ++dma_active; return 204; }
+     errno = ENOENT; return -1;
+ }
+-int __wrap_close(int fd) { assert(fd == 203 || fd == 204); --dma_active; return 0; }
+-int __wrap_fstat(int fd, struct stat *s) {
++int unet_test_close(int fd) { assert(fd == 203 || fd == 204); --dma_active; return 0; }
++int unet_test_fstat(int fd, struct stat *s) {
+     assert(fd == 203 || fd == 204); memset(s, 0, sizeof(*s));
+     s->st_mode = bad_kind ? S_IFREG : S_IFCHR; s->st_rdev = makedev(240, fd - 203); return 0;
+ }
+-char *__wrap_realpath(const char *p, char *out) {
++char *unet_test_realpath(const char *p, char *out) {
+     assert(strstr(p, "/sys/dev/char/240:"));
+     strcpy(out, bad_bdf ? "/sys/devices/0000:4a:00.0/xdma/xdma0" : "/sys/devices/0000:3a:00.0/xdma/xdma0"); return out;
+ }
+@@ -98,8 +102,8 @@
+     if (writing) memcpy(location(off, n), data, n); else memcpy(data, location(off, n), n);
+     return (ssize_t)n;
+ }
+-ssize_t __wrap_pwrite(int fd, const void *v, size_t n, off_t off) { return dma_operation(fd, (void *)v, n, off, 1); }
+-ssize_t __wrap_pread(int fd, void *v, size_t n, off_t off) { return dma_operation(fd, v, n, off, 0); }
++ssize_t unet_test_pwrite(int fd, const void *v, size_t n, off_t off) { return dma_operation(fd, (void *)v, n, off, 1); }
++ssize_t unet_test_pread(int fd, void *v, size_t n, off_t off) { return dma_operation(fd, v, n, off, 0); }
+ static void fringe_tests(void) {
+     unsigned char source[160], dest[160];
+     for (int i = 0; i < 160; ++i) source[i] = (unsigned char)(i * 37);
+--- a/tests/run_validation.py
++++ b/tests/run_validation.py
+@@ -49,11 +49,18 @@
+         run("Generate enhanced export manifest", [sys.executable, "-m", "python.golden_model.fused_unet", "--write-manifest"])
+         run("Python schedule, golden model and driver ABI checks", [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-p", "test_software.py", "-v"])
+         cc = [os.environ.get("CC", "gcc"), "-std=gnu99", "-O2", "-Wall", "-Wextra", "-Werror",
+-              "-Itests/sdk_mock", "-Ifpga/host"]
+-        transport_sources = ["fpga/host/fpga_access.c", "tests/test_transport.c",
+-                             "-Wl,--wrap=open,--wrap=close,--wrap=fstat,--wrap=realpath,--wrap=pread,--wrap=pwrite"]
++              "-Itests/sdk_mock", "-Ifpga/host", "-DUNET_TRANSPORT_TEST"]
++        transport_sources = ["fpga/host/fpga_access.c", "tests/test_transport.c"]
+         run("Build actual C transport with mocked AWS SDK and XDMA syscalls", cc + transport_sources + ["-o", "build/test_transport"])
+         run("MMIO32/64, WC, fence, explicit XDMA, partial transfers and failures", ["build/test_transport"])
++        for name, flags in (
++            ("fortify", ["-U_FORTIFY_SOURCE", "-D_FORTIFY_SOURCE=2"]),
++            ("largefile", ["-D_FILE_OFFSET_BITS=64"]),
++            ("fortify_largefile", ["-U_FORTIFY_SOURCE", "-D_FORTIFY_SOURCE=2", "-D_FILE_OFFSET_BITS=64"]),
++        ):
++            binary = f"build/test_transport_{name}"
++            run(f"Build transport portability regression: {name}", cc + flags + transport_sources + ["-o", binary])
++            run(f"Transport portability regression: {name}", [binary])
+         run("Build plan and functional host", ["make", "-C", "fpga/host", "plan", "sim"])
+         run("Build numerical kernel checks", cpp + ["fpga/hls/unet_fused_io256.cpp", "fpga/hls/tb_fused_io256.cpp", "-o", "build/test_kernels"])
+         run("Numerical kernels, partial tiles, row padding and output guards", ["build/test_kernels"])
